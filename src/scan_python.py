@@ -50,11 +50,11 @@ async def scan_py(root: Node, source: bytes) -> AsyncGenerator[SrcFlag]:
             if match1:
                 yield SrcFlag(node.start_point.row + 1, "'Step #'-style comments.", 0.3)
             if match2:
-                yield SrcFlag(node.start_point.row + 1, "Comment without space after #", -0.2)
+                yield SrcFlag(node.start_point.row + 1, "Comment without space after #", -0.25)
             if orig_text.strip() == "#":
                 yield SrcFlag(node.start_point.row + 1, "Empty comment", 0.02)
             if len(text) >= 2 and text[0] == text[0].capitalize() and text[1] != text[1].capitalize():
-                yield SrcFlag(node.start_point.row + 1, "Capitalised comment", 0.005)
+                yield SrcFlag(node.start_point.row + 1, "Capitalised comment", 0.0025)
 
         if node.type == "delete_statement":
             yield SrcFlag(
