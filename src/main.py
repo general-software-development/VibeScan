@@ -8,6 +8,9 @@ import colorama as co
 import asyncio
 from hashlib import sha1
 import shutil
+from shared import SrcFlag
+import richui
+from rich.text import Text
 
 app = typer.Typer()
 
@@ -19,7 +22,7 @@ from rich.progress import Progress
 
 def get_line(file: Path, line: int) -> str:
     with open(file, 'r') as f:
-        return f.readlines()[line]
+        return f.readlines()[line - 1]
 
 async def collect_flags_py(node, source):
     return [flag async for flag in scan_py(node, source)]
@@ -35,24 +38,39 @@ async def scan_async(target: str):
             )
 
             otarget = target
-            target = Path(f)
+            target = Path(f).resolve().absolute().resolve()
             if len(otarget.removeprefix("git:").rsplit(":", 1)) == 2:
                 target = target / otarget.removeprefix("git:").rsplit(":", 1)[1]
+
+            target = target.resolve().absolute()
 
             tempdir = Path(f)
 
     else:
-        target = Path(target)
+        target = Path(target).resolve()
 
         tempdir = None
 
-    #print("TARGET:", target.resolve())
-    #exit()
     totalFiles: list[Path] = [p for ext in ("*.py", "*.js", "*.ts", "*.tsx")
                     for p in target.rglob(ext)
                     if p.is_file()]
 
-    allFileScores = {}
+    allFileFlags: dict[str, list[SrcFlag]] = {}
+
+    def getScoreForFile(flags: list[SrcFlag]) -> float:
+        if len(flags) == 0:
+            return 0.0
+
+        return (
+            sum(map(lambda x: x.ai, flags))
+            + sum(map(lambda x: x.mixed, flags)) / 2
+        ) / (
+            sum(map(lambda x: x.ai, flags))
+            + sum(map(lambda x: x.mixed, flags))
+            + sum(map(lambda x: x.human, flags))
+        ) \
+        * (1 - 1 / (len(flags) + 1)) \
+        * 100 if len(flags) > 0 else 0
 
     with Progress(console=console) as p:
         task = p.add_task("Checking files", total=len(totalFiles))
@@ -64,39 +82,128 @@ async def scan_async(target: str):
 
                 node = parse(source, "python")
                 flags = scan_py(node, source.encode())
-                fileScores = []
+                allFileFlags.setdefault(str(file.absolute()), [])
                 async for flag in flags:
-                    console.print((
-                        f"{'[green]' if flag.score <= 0 else '[red]'}"
-                        + f"{'+' if flag.score > 0 else ''}"
-                        + f"{flag.score}"
-                        + f"{'[/green]' if flag.score <= 0 else '[/red]'}\t"
-                        + f"{file}:{flag.line}\n"
-                        + f"    {flag.reason}\n"
-                        + f"\t[dim]> {get_line(file, flag.line - 1)}[/dim]"
-                    ), end = '\n\n')
-                    fileScores.append(flag.score)
-                allFileScores[file.name] = (sum(fileScores) / len(fileScores)) if len(fileScores) != 0 else 0
+                    allFileFlags.setdefault(str(file.absolute()), []).append(flag)
 
             p.advance(task)
 
-    avgScore = (sum(allFileScores.values()) / len(allFileScores.values())) if len(allFileScores.values()) else 0
+    allFlags = [flag for flags in allFileFlags.values() for flag in flags]
+    allAiFlags = list(filter(lambda x: x.ai, allFlags))
+    allMixedFlags = list(filter(lambda x: x.mixed, allFlags))
+    allHumanFlags = list(filter(lambda x: x.human, allFlags))
 
-    for fileName, fileScore in allFileScores.items():
+    totalAvgScore = (
+        (sum(map(getScoreForFile, allFileFlags.values())) / len(allFileFlags.values()))
+        if len(allFileFlags.values()) != 0 else
+        0
+    )
+
+    def show_file_menu(file: str, flags: list[SrcFlag]):
+        console.clear()
+
+        score = getScoreForFile(flags)
+        localAiFlags = list(filter(lambda x: x.ai, flags))
+        localMixedFlags = list(filter(lambda x: x.mixed, flags))
+        localHumanFlags = list(filter(lambda x: x.human, flags))
+
+        with console.pager(styles=True):
+            console.print((
+                f"Average Score: {'[red]' if score > 30 else '[yellow]' if score > 7.5 else '[green]'}"
+                f"{score:.2f}%"
+                f"[/]"
+            ))
+            console.print((
+                f"AI Flags: "
+                f"{'[red]'
+                   if len(localAiFlags) > len(flags) / 2 else
+                   '[yellow]' if len(localAiFlags) > 0 else '[green]'
+                }"
+                f"{len(localAiFlags)}"
+                f"[/]"
+            ))
+            console.print((
+                f"Mixed Flags: "
+                f"{'[red]'
+                   if len(localMixedFlags) > 2 * len(flags) / 3 else
+                   '[yellow]' if len(localMixedFlags) > 0 else '[green]'
+                }"
+                f"{len(localMixedFlags)}"
+                f"[/]"
+            ))
+            console.print((
+                f"Human Markers: "
+                f"{'[green]'
+                   if len(localHumanFlags) > len(flags) / 2 else
+                   '[yellow]' if len(localHumanFlags) > 0 else '[red]'
+                }"
+                f"{len(localHumanFlags)}"
+                f"[/]"
+            ), end='')
+            console.print("\n\n", end='')
+            console.rule()
+
+            for flag in flags:
+                console.print((
+                    f"{'[red]-' if flag.ai else '[yellow]-' if flag.mixed else '[green]+'}"
+                    f"{flag.score}"
+                    f"[/] {Path(file).relative_to(target)}:{flag.line}"
+                ))
+                console.print(f"    {flag.reason}")
+                console.print(f"        [dim]> {Text.from_ansi(get_line(Path(file), flag.line))}[/]")
+
+    def show_main_menu():
         console.print((
-            f"Avg score for {fileName}: "
-            f"{'[red]' if fileScore > 0 else '[green]'}"
-            f"{fileScore}"
-            f"[/]\n"
-        ), end='')
+            f"Average Score: {'[red]' if totalAvgScore > 30 else '[yellow]' if totalAvgScore > 7.5 else '[green]'}"
+            f"{totalAvgScore:.2f}%"
+            f"[/]"
+        ))
+        console.print((
+            f"AI Flags: "
+            f"{'[red]'
+               if len(allAiFlags) > len(allFileFlags.values()) / 2 else
+               '[yellow]' if len(allAiFlags) > 0 else '[green]'
+            }"
+            f"{len(allAiFlags)}"
+            f"[/]"
+        ))
+        console.print((
+            f"Mixed Flags: "
+            f"{'[red]'
+               if len(allMixedFlags) > 2 * len(allFileFlags.values()) / 3 else
+               '[yellow]' if len(allMixedFlags) > 0 else '[green]'
+            }"
+            f"{len(allMixedFlags)}"
+            f"[/]"
+        ))
+        console.print((
+            f"Human Markers: "
+            f"{'[green]'
+               if len(allHumanFlags) > len(allFileFlags.values()) / 2 else
+               '[yellow]' if len(allHumanFlags) > 0 else '[red]'
+            }"
+            f"{len(allHumanFlags)}"
+            f"[/]"
+        ))
+        menu = richui.SelectionMenu([
+            (
+                "[red]" if getScoreForFile(flags) > 30
+                else "[yellow]" if getScoreForFile(flags) > 7.5
+                else "[green]"
+            ) + str(round(getScoreForFile(flags), 2)) + "[/] " + file for file, flags in allFileFlags.items()
+        ], console.size.height - 5)
+        choice = menu.prompt(console)
+        if choice is None:
+            return
+        
+        chosenFile = list(allFileFlags.keys())[choice]
+        show_file_menu(chosenFile, allFileFlags[chosenFile])
+        show_main_menu()
 
-    console.print(f"\n\n")
-    console.rule("Average Score")
-    console.rule((
-        f"{'[red]' if fileScore > 0 else '[green]'}"
-        f"{avgScore}"
-        f"[/]"
-    ))
+    try:
+        show_main_menu()
+    except KeyboardInterrupt:
+        pass
 
     if tempdir is not None:
         shutil.rmtree(tempdir)
